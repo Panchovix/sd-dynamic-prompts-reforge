@@ -1,4 +1,4 @@
-/* global gradioApp, get_uiCurrentTabContent, onUiUpdate, onUiLoaded */
+/* global gradioApp, get_uiCurrentTab, get_uiCurrentTabContent, onUiUpdate, onUiLoaded */
 // prettier-ignore
 const SDDP_HELP_TEXTS = {
   "sddp-disable-negative-prompt": "Don't use prompt magic on negative prompts.",
@@ -267,6 +267,9 @@ class SDDP_UI {
       this.messageReadTimer = setInterval(this.doReadMessage.bind(this), 120);
     }
     const treeDiv = gradioApp().querySelector("#sddp-wildcard-tree");
+    if (!this.treeView && treeDiv && this.treeContent) {
+      this.setupTree();
+    }
     if (this.treeView && treeDiv && this.treeView.node !== treeDiv) {
       this.treeView = null;
       this.searchKeyConfigured = false;
@@ -341,15 +344,45 @@ class SDDP_UI {
 const SDDP = new SDDP_UI();
 window.SDDP = SDDP;
 
-function checkWildcardManagerTab() {
-  SDDP.configureHelpTexts();
+function isWildcardManagerTabSelected() {
+  const currentBtn =
+    (typeof get_uiCurrentTab === "function" && get_uiCurrentTab()) ||
+    gradioApp().querySelector(
+      '#tabs [role="tab"][aria-selected="true"], #tabs .tab-nav button.selected',
+    );
+  if (currentBtn?.id === "tab_sddp-wildcard-manager-button") {
+    return true;
+  }
   const currentTab =
     (typeof get_uiCurrentTabContent === "function" && get_uiCurrentTabContent()) ||
     gradioApp().querySelector(
-      '#tabs [role="tabpanel"][id^=tab_]:not([hidden]), #tabs .tabitem[id^=tab_]:not([style*="display: none"])',
+      '#tabs [role="tabpanel"][id^=tab_]:not([hidden]):not([style*="display: none"]), #tabs .tabitem[id^=tab_]:not([style*="display: none"])',
     );
-  if (currentTab?.id === "tab_sddp-wildcard-manager") {
-    SDDP.onWildcardManagerTabActivate();
+  return currentTab?.id === "tab_sddp-wildcard-manager";
+}
+
+let sddpTabRetryTimer = null;
+let sddpTabRetries = 0;
+
+function checkWildcardManagerTab() {
+  SDDP.configureHelpTexts();
+  if (!isWildcardManagerTabSelected()) {
+    if (sddpTabRetryTimer) {
+      clearTimeout(sddpTabRetryTimer);
+      sddpTabRetryTimer = null;
+    }
+    sddpTabRetries = 0;
+    return;
+  }
+  SDDP.onWildcardManagerTabActivate();
+  const treeReady =
+    !!SDDP.wildcardsLoaded && !!gradioApp().querySelector("#sddp-wildcard-tree");
+  if (!treeReady && sddpTabRetries < 30 && !sddpTabRetryTimer) {
+    sddpTabRetries += 1;
+    sddpTabRetryTimer = setTimeout(() => {
+      sddpTabRetryTimer = null;
+      checkWildcardManagerTab();
+    }, 80);
   }
 }
 
@@ -358,3 +391,7 @@ function checkWildcardManagerTab() {
   window.onUiUpdate
 )(checkWildcardManagerTab);
 window.onUiTabChange?.(checkWildcardManagerTab);
+window.onElementMounted?.(
+  "#sddp-wildcard-tree, #sddp-wildcard-c2s-action-button",
+  checkWildcardManagerTab,
+);
