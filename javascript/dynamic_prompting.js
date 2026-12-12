@@ -173,14 +173,22 @@ class SDDP_UI {
     const outbox = gradioApp().querySelector(
       "#sddp-wildcard-c2s-message-textbox textarea",
     );
+    const actionBtn = gradioApp().querySelector("#sddp-wildcard-c2s-action-button");
+    if (!outbox || !actionBtn) return false;
     outbox.value = this.formatPayload(payload);
     // See https://github.com/AUTOMATIC1111/stable-diffusion-webui/commit/38b7186e6e3a4dffc93225308b822f0dae43a47d
     window.updateInput?.(outbox);
-    gradioApp().querySelector("#sddp-wildcard-c2s-action-button").click();
+    actionBtn.click();
+    return true;
   }
 
   requestWildcardTree() {
-    gradioApp().querySelector("#sddp-wildcard-load-tree-button")?.click();
+    const loadBtn = gradioApp().querySelector("#sddp-wildcard-load-tree-button");
+    if (loadBtn) {
+      loadBtn.click();
+      return true;
+    }
+    return this.sendAction({ action: "load tree" });
   }
 
   doReadMessage() {
@@ -251,11 +259,22 @@ class SDDP_UI {
 
   onWildcardManagerTabActivate() {
     if (!this.wildcardsLoaded) {
-      this.requestWildcardTree();
-      this.wildcardsLoaded = true;
+      if (this.requestWildcardTree()) {
+        this.wildcardsLoaded = true;
+      }
     }
     if (!this.messageReadTimer) {
       this.messageReadTimer = setInterval(this.doReadMessage.bind(this), 120);
+    }
+    const treeDiv = gradioApp().querySelector("#sddp-wildcard-tree");
+    if (this.treeView && treeDiv && this.treeView.node !== treeDiv) {
+      this.treeView = null;
+      this.searchKeyConfigured = false;
+      if (this.treeContent) {
+        this.setupTree();
+      } else {
+        this.requestWildcardTree();
+      }
     }
     if (!this.searchKeyConfigured) {
       const debouncedSearch = this.debounce(
@@ -266,10 +285,11 @@ class SDDP_UI {
         () => (this.collectionCount > 5000 ? 500 : 50),
         this,
       );
-      gradioApp()
-        .querySelector("#sddp-wildcard-search textarea")
-        ?.addEventListener("input", debouncedSearch);
-      this.searchKeyConfigured = true;
+      const searchBox = gradioApp().querySelector("#sddp-wildcard-search textarea");
+      if (searchBox) {
+        searchBox.addEventListener("input", debouncedSearch);
+        this.searchKeyConfigured = true;
+      }
     }
   }
 
@@ -321,18 +341,20 @@ class SDDP_UI {
 const SDDP = new SDDP_UI();
 window.SDDP = SDDP;
 
+function checkWildcardManagerTab() {
+  SDDP.configureHelpTexts();
+  const currentTab =
+    (typeof get_uiCurrentTabContent === "function" && get_uiCurrentTabContent()) ||
+    gradioApp().querySelector(
+      '#tabs [role="tabpanel"][id^=tab_]:not([hidden]), #tabs .tabitem[id^=tab_]:not([style*="display: none"])',
+    );
+  if (currentTab?.id === "tab_sddp-wildcard-manager") {
+    SDDP.onWildcardManagerTabActivate();
+  }
+}
+
 (
   window.onAfterUiUpdate || // sd-webui 1.3.0+
   window.onUiUpdate
-)(() => {
-  SDDP.configureHelpTexts();
-  // Work around a bug in get_uiCurrentTabContent() and nested tabs
-  // (can be replaced with get_uiCurrentTabContent() if
-  // https://github.com/AUTOMATIC1111/stable-diffusion-webui/pull/10863 is merged)
-  const currentVisibleTopLevelTab = gradioApp().querySelector(
-    '#tabs > .tabitem[id^=tab_]:not([style*="display: none"])',
-  );
-  if (currentVisibleTopLevelTab?.id === "tab_sddp-wildcard-manager") {
-    SDDP.onWildcardManagerTabActivate();
-  }
-});
+)(checkWildcardManagerTab);
+window.onUiTabChange?.(checkWildcardManagerTab);

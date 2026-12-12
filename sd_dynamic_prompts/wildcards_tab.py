@@ -242,6 +242,8 @@ def delete_tree_callback(confirm_delete):
 def handle_message(event_str: str) -> str:
     try:
         event = json.loads(event_str)
+        if event["action"] == LOAD_TREE_ACTION:
+            return refresh_wildcards_callback()
         if event["action"] == LOAD_FILE_ACTION:
             return handle_load_wildcard(event)
         raise ValueError(f"Unknown event: {event}")
