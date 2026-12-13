@@ -17,6 +17,7 @@ def get_seeds(
     use_fixed_seed,
     is_combinatorial=False,
     combinatorial_batches=1,
+    batch_sizes: list[int] | None = None,
 ) -> tuple[list[int], list[int]]:
     if p.subseed_strength != 0:
         seed = int(p.all_seeds[0])
@@ -29,8 +30,11 @@ def get_seeds(
         if is_combinatorial:
             all_seeds = []
             all_subseeds = [subseed] * num_seeds
-            for i in range(combinatorial_batches):
-                all_seeds.extend([seed + i] * (num_seeds // combinatorial_batches))
+            if batch_sizes is None:
+                size, extra = divmod(num_seeds, combinatorial_batches)
+                batch_sizes = [size + (i < extra) for i in range(combinatorial_batches)]
+            for i, size in enumerate(batch_sizes):
+                all_seeds.extend([seed + i] * size)
         else:
             all_seeds = [seed] * num_seeds
             all_subseeds = [subseed] * num_seeds
@@ -104,6 +108,30 @@ def generate_prompts(
         return generate_prompt_cross_product(all_prompts, all_negative_prompts)
 
     return all_prompts, repeat_iterable_to_length(all_negative_prompts, num_prompts)
+
+
+def generate_combinatorial_batches(
+    prompt_generator: PromptGenerator,
+    negative_prompt_generator: PromptGenerator,
+    prompt: str,
+    negative_prompt: str | None,
+    batches: int,
+    limit: int | None,
+) -> tuple[list[str], list[str], list[int]]:
+    """Cross positives and negatives within each batch, respecting the total cap."""
+    positives, negatives, sizes = [], [], []
+    for _ in range(batches):
+        remaining = None if limit is None else limit - len(positives)
+        if remaining == 0:
+            break
+        pos = prompt_generator.generate(prompt, remaining) or [""]
+        neg = negative_prompt_generator.generate(negative_prompt, remaining) or [""]
+        start = len(positives)
+        for positive, negative in islice(product(pos, neg), remaining):
+            positives.append(positive)
+            negatives.append(negative)
+        sizes.append(len(positives) - start)
+    return positives, negatives, sizes
 
 
 def generate_prompt_cross_product(

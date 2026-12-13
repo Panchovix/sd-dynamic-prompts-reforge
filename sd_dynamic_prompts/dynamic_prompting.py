@@ -19,6 +19,7 @@ from sd_dynamic_prompts import __version__, callbacks
 from sd_dynamic_prompts.element_ids import make_element_id
 from sd_dynamic_prompts.generator_builder import GeneratorBuilder
 from sd_dynamic_prompts.helpers import (
+    generate_combinatorial_batches,
     generate_prompts,
     get_seeds,
     load_magicprompt_models,
@@ -412,13 +413,21 @@ class Script(scripts.Script):
         original_seed = p.seed
         num_images = p.n_iter * p.batch_size
 
+        # Jinja generates one render per WebUI image and takes precedence in the builder.
+        is_combinatorial = is_combinatorial and not enable_jinja_templates
         if is_combinatorial:
             if max_generations == 0:
                 num_images = None
             else:
                 num_images = max_generations
 
-        combinatorial_batches = int(combinatorial_batches)
+        combinatorial_batches = max(1, int(combinatorial_batches))
+        use_matrix = is_combinatorial and not is_feeling_lucky
+        freeze = should_freeze_prompt(p)
+        if use_matrix and freeze:
+            # Draw each template once, then produce variations of that same pair.
+            num_images = num_images or combinatorial_batches
+        batch_sizes = None
         if self._auto_purge_cache:
             self._wildcard_manager.clear_cache()
 
@@ -441,7 +450,10 @@ class Script(scripts.Script):
                     enable_jinja_templates,
                     limit_prompts=self._limit_jinja_prompts,
                 )
-                .set_is_combinatorial(is_combinatorial, combinatorial_batches)
+                .set_is_combinatorial(
+                    is_combinatorial,
+                    1 if use_matrix else combinatorial_batches,
+                )
                 .set_is_magic_prompt(
                     is_magic_prompt=is_magic_prompt,
                     magic_model=magic_model,
@@ -455,7 +467,7 @@ class Script(scripts.Script):
                 .set_unlink_seed_from_prompt(unlink_seed_from_prompt)
                 .set_seed(original_seed)
                 .set_context(p)
-                .set_freeze_prompt(should_freeze_prompt(p))
+                .set_freeze_prompt(freeze)
             )
 
             generator = generator_builder.create_generator()
@@ -466,25 +478,35 @@ class Script(scripts.Script):
             else:
                 negative_generator = generator
 
-            all_seeds = None
-            if num_images and not unlink_seed_from_prompt:
-                p.all_seeds, p.all_subseeds = get_seeds(
-                    p,
-                    num_images,
-                    use_fixed_seed,
-                    is_combinatorial,
+            if use_matrix and not freeze:
+                all_prompts, all_negative_prompts, batch_sizes = generate_combinatorial_batches(
+                    generator,
+                    negative_generator,
+                    original_prompt,
+                    original_negative_prompt,
                     combinatorial_batches,
+                    num_images,
                 )
-                all_seeds = p.all_seeds
+            else:
+                all_seeds = None
+                if num_images and not unlink_seed_from_prompt:
+                    p.all_seeds, p.all_subseeds = get_seeds(
+                        p,
+                        num_images,
+                        use_fixed_seed,
+                        is_combinatorial,
+                        combinatorial_batches,
+                    )
+                    all_seeds = p.all_seeds
 
-            all_prompts, all_negative_prompts = generate_prompts(
-                prompt_generator=generator,
-                negative_prompt_generator=negative_generator,
-                prompt=original_prompt,
-                negative_prompt=original_negative_prompt,
-                num_prompts=num_images,
-                seeds=all_seeds,
-            )
+                all_prompts, all_negative_prompts = generate_prompts(
+                    prompt_generator=generator,
+                    negative_prompt_generator=negative_generator,
+                    prompt=original_prompt,
+                    negative_prompt=original_negative_prompt,
+                    num_prompts=num_images,
+                    seeds=all_seeds,
+                )
 
         except GeneratorException as e:
             logger.exception(e)
@@ -494,13 +516,14 @@ class Script(scripts.Script):
         updated_count = len(all_prompts)
         p.n_iter = math.ceil(updated_count / p.batch_size)
 
-        if num_images != updated_count:
+        if use_matrix or num_images != updated_count:
             p.all_seeds, p.all_subseeds = get_seeds(
                 p,
                 updated_count,
                 use_fixed_seed,
                 is_combinatorial,
                 combinatorial_batches,
+                batch_sizes=batch_sizes,
             )
 
         if updated_count > 1:

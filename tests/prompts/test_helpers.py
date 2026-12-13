@@ -38,9 +38,9 @@ def test_get_seeds_with_fixed_seed_batched_combinatorial(processing):
     )
     seed0 = processing.seed
     assert seeds == (
-        [seed0] * (num_seeds // 3)
-        + [seed0 + 1] * (num_seeds // 3)
-        + [seed0 + 2] * (num_seeds // 3)
+        [seed0] * 4
+        + [seed0 + 1] * 3
+        + [seed0 + 2] * 3
     )
     assert subseeds == [processing.subseed] * num_seeds
 
@@ -55,9 +55,9 @@ def test_get_seeds_with_fixed_seed_batched_combinatorial(processing):
     )
     seed0 = processing.all_seeds[0]
     assert seeds == (
-        [seed0] * (num_seeds // 3)
-        + [seed0 + 1] * (num_seeds // 3)
-        + [seed0 + 2] * (num_seeds // 3)
+        [seed0] * 4
+        + [seed0 + 1] * 3
+        + [seed0 + 2] * 3
     )
     assert subseeds == [processing.all_subseeds[0]] * num_seeds
 
