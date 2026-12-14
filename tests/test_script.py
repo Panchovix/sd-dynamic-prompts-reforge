@@ -44,15 +44,21 @@ def test_script(
         processing.batch_size = 3
     processing.set_prompt_for_test("{red|green|blue} ball")
     processing.set_negative_prompt_for_test("ugly")
+    processing.main_prompt = "{red|green|blue} ball # comment"
+    processing.main_negative_prompt = "ugly # comment"
+    processing.hr_main_prompt = "{red|green|blue} ball # comment"
+    processing.hr_main_negative_prompt = "ugly # comment"
     processing.enable_hr = enable_hr
     run_script(processing, is_combinatorial=is_combinatorial)
     assert isinstance(processing.all_prompts, list)
     assert isinstance(processing.all_negative_prompts, list)
     assert isinstance(processing.all_hr_prompts, list)
     assert isinstance(processing.all_hr_negative_prompts, list)
-    assert processing.main_prompt == processing.all_prompts[0]
-    assert processing.main_negative_prompt == processing.all_negative_prompts[0]
-    assert "{" not in processing.main_prompt
+    assert processing.main_prompt == "{red|green|blue} ball"
+    assert processing.main_negative_prompt == "ugly"
+    if enable_hr:
+        assert processing.hr_main_prompt == "{red|green|blue} ball"
+        assert processing.hr_main_negative_prompt == "ugly"
 
     if is_combinatorial:
         assert processing.all_prompts == ["red ball", "green ball", "blue ball"]
@@ -63,6 +69,35 @@ def test_script(
             assert processing.all_hr_negative_prompts == processing.all_negative_prompts
     else:
         assert len(processing.all_prompts) == 3  # can't assert on the contents
+
+
+@pytest.mark.parametrize("enable_hr", [True, False], ids=["yes_hr", "no_hr"])
+def test_single_image_resolves_main_prompt(
+    monkeypatch_webui,
+    processing,
+    enable_hr,
+):
+    processing.batch_size = 1
+    processing.n_iter = 1
+    processing.enable_hr = enable_hr
+    processing.set_prompt_for_test("{red|green|blue} ball")
+    processing.set_negative_prompt_for_test("{bad|ugly}")
+    run_script(processing, is_combinatorial=False)
+
+    assert len(processing.all_prompts) == 1
+    assert len(processing.all_negative_prompts) == 1
+    assert processing.main_prompt == processing.all_prompts[0]
+    assert "{" not in processing.main_prompt
+    assert processing.main_negative_prompt == processing.all_negative_prompts[0]
+    assert "{" not in processing.main_negative_prompt
+
+    if enable_hr:
+        assert len(processing.all_hr_prompts) == 1
+        assert len(processing.all_hr_negative_prompts) == 1
+        assert processing.hr_main_prompt == processing.all_hr_prompts[0]
+        assert "{" not in processing.hr_main_prompt
+        assert processing.hr_main_negative_prompt == processing.all_hr_negative_prompts[0]
+        assert "{" not in processing.hr_main_negative_prompt
 
 
 @pytest.mark.parametrize(
@@ -103,6 +138,16 @@ def test_combinatorial_batches(
     assert p.all_subseeds == [p.subseed + (0 if fixed else i) for i in range(count)]
     assert p.batch_size == 3
     assert p.n_iter == (count + 2) // 3
+    if count == 1:
+        assert p.main_prompt == p.all_prompts[0]
+        assert p.main_negative_prompt == p.all_negative_prompts[0]
+        assert p.hr_main_prompt == p.all_hr_prompts[0]
+        assert p.hr_main_negative_prompt == p.all_hr_negative_prompts[0]
+    else:
+        assert p.main_prompt == "{red|blue}"
+        assert p.main_negative_prompt == negative
+        assert p.hr_main_prompt == "{red|blue}"
+        assert p.hr_main_negative_prompt == negative
 
 
 def test_combinatorial_variation(monkeypatch_webui, processing):

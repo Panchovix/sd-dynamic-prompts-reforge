@@ -548,14 +548,6 @@ class Script(scripts.Script):
         p.all_prompts = all_prompts
         p.all_negative_prompts = all_negative_prompts
 
-        # Forge stores the prompt used for batch-grid infotext before extensions run.
-        # Keep it in sync with the generated prompts instead of leaving the raw
-        # dynamic prompt template in the grid metadata.
-        if hasattr(p, "main_prompt"):
-            p.main_prompt = all_prompts[0]
-        if hasattr(p, "main_negative_prompt"):
-            p.main_negative_prompt = all_negative_prompts[0]
-
         if no_image_generation:
             logger.debug("No image generation requested - exiting")
             # Need a minimum of batch size images to avoid errors
@@ -576,6 +568,31 @@ class Script(scripts.Script):
                 original_negative_hr_prompt,
                 original_negative_prompt,
             )
+
+        # Forge/reForge stores `main_prompt` before extensions run and uses it for
+        # the batch-grid infotext (`infotexts[0]`). Resolve it when generating a
+        # single image, and preserve the raw wildcard template when generating
+        # multiple images so the grid retains the template.
+        if len(all_prompts) == 1:
+            if hasattr(p, "main_prompt") and all_prompts:
+                p.main_prompt = all_prompts[0]
+            if hasattr(p, "main_negative_prompt") and all_negative_prompts:
+                p.main_negative_prompt = all_negative_prompts[0]
+            if hr_fix_enabled:
+                if hasattr(p, "hr_main_prompt") and p.all_hr_prompts:
+                    p.hr_main_prompt = p.all_hr_prompts[0]
+                if hasattr(p, "hr_main_negative_prompt") and p.all_hr_negative_prompts:
+                    p.hr_main_negative_prompt = p.all_hr_negative_prompts[0]
+        else:
+            if hasattr(p, "main_prompt"):
+                p.main_prompt = original_prompt
+            if hasattr(p, "main_negative_prompt"):
+                p.main_negative_prompt = original_negative_prompt
+            if hr_fix_enabled:
+                if hasattr(p, "hr_main_prompt"):
+                    p.hr_main_prompt = original_hr_prompt
+                if hasattr(p, "hr_main_negative_prompt"):
+                    p.hr_main_negative_prompt = original_negative_hr_prompt
 
 
 callbacks.register_settings()  # Settings need to be registered early, see #754.
