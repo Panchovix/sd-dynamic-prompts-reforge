@@ -19,17 +19,21 @@ from sd_dynamic_prompts import __version__, callbacks
 from sd_dynamic_prompts.element_ids import make_element_id
 from sd_dynamic_prompts.generator_builder import GeneratorBuilder
 from sd_dynamic_prompts.helpers import (
-    generate_combinatorial_batches,
-    generate_prompts,
     get_seeds,
     load_magicprompt_models,
-    repeat_iterable_to_length,
     should_freeze_prompt,
 )
 from sd_dynamic_prompts.paths import (
     get_extension_base_path,
     get_magicprompt_models_txt_path,
     get_wildcard_dir,
+)
+from sd_dynamic_prompts.prompt_sync import (
+    ChoiceMap,
+    expand_secondary_prompt,
+    generate_combinatorial_batches_with_choices,
+    generate_prompts_with_choices,
+    merge_choice_maps,
 )
 from sd_dynamic_prompts.prompt_writer import PromptWriter
 
@@ -44,8 +48,12 @@ if is_debug:
     logger.setLevel(logging.DEBUG)
 
 
-def _get_effective_prompt(prompts: list[str], prompt: str) -> str:
-    return prompts[0] if prompts else prompt
+def _get_effective_prompt(prompts: list[str] | None, prompt: str) -> str:
+    if prompts:
+        return prompts[0]
+    if isinstance(prompt, list):
+        return prompt[0] if prompt else ""
+    return prompt
 
 
 loaded_count = 0
@@ -64,14 +72,144 @@ def _get_install_error_message() -> str | None:
     return None
 
 
-def _get_hr_fix_prompts(
-    prompts: list[str],
-    original_hr_prompt: str,
+def _seed_for_index(p, idx: int, fallback_seed: int | None) -> int | None:
+    seeds = getattr(p, "all_seeds", None)
+    if seeds and idx < len(seeds):
+        return int(seeds[idx])
+    if fallback_seed is None:
+        return None
+    return int(fallback_seed) + idx
+
+
+def _build_jinja_context(
+    p,
     original_prompt: str,
-) -> list[str]:
-    if original_prompt == original_hr_prompt:
-        return list(prompts)
-    return repeat_iterable_to_length([original_hr_prompt], len(prompts))
+    original_negative_prompt: str,
+) -> dict:
+    sd_model = getattr(p, "sd_model", None)
+    checkpoint_info = getattr(sd_model, "sd_checkpoint_info", None)
+    return {
+        "model": {
+            "filename": getattr(checkpoint_info, "filename", ""),
+            "title": getattr(checkpoint_info, "title", ""),
+            "hash": getattr(checkpoint_info, "hash", ""),
+            "model_name": getattr(checkpoint_info, "model_name", ""),
+        },
+        "image": {
+            "width": getattr(p, "width", 512),
+            "height": getattr(p, "height", 512),
+        },
+        "parameters": {
+            "steps": getattr(p, "steps", 20),
+            "batch_size": getattr(p, "batch_size", 1),
+            "num_batches": getattr(p, "n_iter", 1),
+            "width": getattr(p, "width", 512),
+            "height": getattr(p, "height", 512),
+            "cfg_scale": getattr(p, "cfg_scale", 7),
+            "sampler_name": getattr(p, "sampler_name", ""),
+            "seed": getattr(p, "seed", -1),
+        },
+        "prompt": {
+            "prompt": original_prompt,
+            "negative_prompt": original_negative_prompt,
+        },
+    }
+
+
+def _has_dp_syntax(
+    prompt: str,
+    parser_config: ParserConfig,
+    is_jinja: bool,
+) -> bool:
+    if not prompt:
+        return False
+    tokens = [
+        parser_config.variant_start,
+        parser_config.wildcard_wrap,
+        "${",
+    ]
+    if is_jinja:
+        tokens.append("{")
+    return any(tok and tok in prompt for tok in tokens)
+
+
+def _expand_hr_prompts(
+    *,
+    p,
+    base_prompts: list[str],
+    base_choices: list[ChoiceMap],
+    original_hr_prompt: str,
+    hr_was_empty: bool,
+    wildcard_manager: WildcardManager,
+    parser_config: ParserConfig,
+    fallback_seed: int | None,
+    salt: str,
+    sync: bool,
+    freeze: bool,
+    unlink_seed: bool,
+    ignore_whitespace: bool,
+    is_jinja: bool,
+    jinja_context: dict | None,
+) -> tuple[list[str], list[ChoiceMap]]:
+    if hr_was_empty:
+        return list(base_prompts), [
+            {k: list(v) for k, v in choices.items()} for choices in base_choices
+        ]
+
+    count = len(base_prompts)
+    if count == 0:
+        return [], []
+
+    if not _has_dp_syntax(original_hr_prompt, parser_config, is_jinja):
+        return [original_hr_prompt] * count, [{} for _ in range(count)]
+
+    try:
+        if freeze:
+            seed0 = _seed_for_index(p, 0, fallback_seed)
+            choices0 = base_choices[0] if base_choices else None
+            text0, hr_choices0 = expand_secondary_prompt(
+                original_hr_prompt,
+                wildcard_manager=wildcard_manager,
+                parser_config=parser_config,
+                seed=seed0,
+                salt=salt,
+                recorded_choices=choices0,
+                sync=sync,
+                unlink_seed=unlink_seed,
+                ignore_whitespace=ignore_whitespace,
+                is_jinja=is_jinja,
+                jinja_context=jinja_context,
+            )
+            return (
+                [text0] * count,
+                [{k: list(v) for k, v in hr_choices0.items()} for _ in range(count)],
+            )
+
+        expanded_prompts: list[str] = []
+        recorded_hr: list[ChoiceMap] = []
+        for i in range(count):
+            hr_seed = _seed_for_index(p, i, fallback_seed)
+            recorded_i = base_choices[i] if i < len(base_choices) else None
+            text, hr_choices = expand_secondary_prompt(
+                original_hr_prompt,
+                wildcard_manager=wildcard_manager,
+                parser_config=parser_config,
+                seed=hr_seed,
+                salt=salt,
+                recorded_choices=recorded_i,
+                sync=sync,
+                unlink_seed=unlink_seed,
+                ignore_whitespace=ignore_whitespace,
+                is_jinja=is_jinja,
+                jinja_context=jinja_context,
+            )
+            expanded_prompts.append(text)
+            recorded_hr.append(hr_choices)
+
+        return expanded_prompts, recorded_hr
+    except Exception as e:
+        logger.warning("Dynamic Prompts: failed to expand Hires prompt (%s); keeping literal prompt", e)
+        return [original_hr_prompt] * count, [{} for _ in range(count)]
 
 
 def get_magic_prompt_device() -> torch.device:
@@ -146,6 +284,17 @@ class Script(scripts.Script):
                     )
 
                 with gr.Group(visible=correct_lib_version):
+                    sync_secondary_prompts = gr.Checkbox(
+                        label="Sync wildcards/choices with Hires fix & ADetailer",
+                        value=True,
+                        info=(
+                            "When enabled, wildcards and {a|b} choices shared between the base prompt "
+                            "and Hires fix / ADetailer resolve 1:1. Uncheck to roll independent random "
+                            "choices in Hires fix and ADetailer."
+                        ),
+                        elem_id=make_element_id("sync-secondary-prompts"),
+                    )
+
                     is_combinatorial = gr.Checkbox(
                         label="Combinatorial generation",
                         value=False,
@@ -341,7 +490,114 @@ class Script(scripts.Script):
             max_generations,
             magic_model,
             magic_blocklist_regex,
+            sync_secondary_prompts,
         ]
+
+    def _process_secondary_pass(
+        self,
+        p,
+        *,
+        sync_secondary_prompts: bool,
+        unlink_seed_from_prompt: bool,
+        enable_jinja_templates: bool,
+        ignore_whitespace: bool,
+        parser_config: ParserConfig,
+    ):
+        fix_seed(p)
+
+        if self._auto_purge_cache:
+            self._wildcard_manager.clear_cache()
+
+        parent_sync = getattr(p, "_dp_parent_sync", None)
+        sync = (
+            bool(sync_secondary_prompts)
+            if parent_sync is None
+            else bool(parent_sync)
+        )
+
+        parent_pos = merge_choice_maps(
+            getattr(p, "_dp_parent_pos_choices", None),
+            getattr(p, "_dp_parent_hr_pos_choices", None),
+        )
+        parent_neg = merge_choice_maps(
+            getattr(p, "_dp_parent_neg_choices", None),
+            getattr(p, "_dp_parent_hr_neg_choices", None),
+        )
+
+        salt = str(getattr(p, "_dp_secondary_salt", "ad"))
+
+        pos_template = _get_effective_prompt(
+            getattr(p, "all_prompts", None),
+            getattr(p, "prompt", ""),
+        )
+        neg_template = _get_effective_prompt(
+            getattr(p, "all_negative_prompts", None),
+            getattr(p, "negative_prompt", ""),
+        )
+
+        sec_seed = getattr(p, "seed", None)
+        if sec_seed is None:
+            all_seeds = getattr(p, "all_seeds", None)
+            if all_seeds:
+                sec_seed = all_seeds[0]
+
+        jinja_context = (
+            _build_jinja_context(p, pos_template, neg_template)
+            if enable_jinja_templates
+            else None
+        )
+
+        try:
+            if pos_template:
+                pos_out, _ = expand_secondary_prompt(
+                    pos_template,
+                    wildcard_manager=self._wildcard_manager,
+                    parser_config=parser_config,
+                    seed=sec_seed,
+                    salt=salt,
+                    recorded_choices=parent_pos,
+                    sync=sync,
+                    unlink_seed=unlink_seed_from_prompt,
+                    ignore_whitespace=ignore_whitespace,
+                    is_jinja=enable_jinja_templates,
+                    jinja_context=jinja_context,
+                )
+            else:
+                pos_out = ""
+        except Exception as e:
+            logger.warning("Dynamic Prompts: failed to expand secondary positive prompt (%s); keeping literal prompt", e)
+            pos_out = pos_template
+
+        try:
+            if neg_template:
+                neg_out, _ = expand_secondary_prompt(
+                    neg_template,
+                    wildcard_manager=self._wildcard_manager,
+                    parser_config=parser_config,
+                    seed=sec_seed,
+                    salt=f"{salt}:neg",
+                    recorded_choices=parent_neg,
+                    sync=sync,
+                    unlink_seed=unlink_seed_from_prompt,
+                    ignore_whitespace=ignore_whitespace,
+                    is_jinja=enable_jinja_templates,
+                    jinja_context=jinja_context,
+                )
+            else:
+                neg_out = ""
+        except Exception as e:
+            logger.warning("Dynamic Prompts: failed to expand secondary negative prompt (%s); keeping literal prompt", e)
+            neg_out = neg_template
+
+        p.all_prompts = [pos_out]
+        p.all_negative_prompts = [neg_out]
+        p.prompt = pos_out
+        p.negative_prompt = neg_out
+        if hasattr(p, "main_prompt"):
+            p.main_prompt = pos_out
+        if hasattr(p, "main_negative_prompt"):
+            p.main_negative_prompt = neg_out
+        return p
 
     def process(
         self,
@@ -364,27 +620,42 @@ class Script(scripts.Script):
         max_generations: int,
         magic_model: str | None,
         magic_blocklist_regex: str | None,
+        sync_secondary_prompts: bool = True,
     ):
+        if getattr(p, "_ad_restore_call", False):
+            logger.debug("Skipping Dynamic Prompts on ADetailer restore call")
+            return p
+
         if not is_enabled:
             logger.debug("Dynamic prompts disabled - exiting")
             return p
 
         ignore_whitespace = opts.dp_ignore_whitespace
 
-        self._prompt_writer.enabled = opts.dp_write_prompts_to_file
         self._limit_jinja_prompts = opts.dp_limit_jinja_prompts
         self._auto_purge_cache = opts.dp_auto_purge_cache
         self._wildcard_manager.dedup_wildcards = not opts.dp_wildcard_manager_no_dedupe
         self._wildcard_manager.sort_wildcards = not opts.dp_wildcard_manager_no_sort
         self._wildcard_manager.shuffle_wildcards = opts.dp_wildcard_manager_shuffle
 
-        magicprompt_batch_size = opts.dp_magicprompt_batch_size
-
         parser_config = ParserConfig(
             variant_start=opts.dp_parser_variant_start,
             variant_end=opts.dp_parser_variant_end,
             wildcard_wrap=opts.dp_parser_wildcard_wrap,
         )
+
+        if getattr(p, "_dp_secondary_pass", False):
+            return self._process_secondary_pass(
+                p,
+                sync_secondary_prompts=sync_secondary_prompts,
+                unlink_seed_from_prompt=unlink_seed_from_prompt,
+                enable_jinja_templates=enable_jinja_templates,
+                ignore_whitespace=ignore_whitespace,
+                parser_config=parser_config,
+            )
+
+        self._prompt_writer.enabled = opts.dp_write_prompts_to_file
+        magicprompt_batch_size = opts.dp_magicprompt_batch_size
 
         fix_seed(p)
 
@@ -479,7 +750,13 @@ class Script(scripts.Script):
                 negative_generator = generator
 
             if use_matrix and not freeze:
-                all_prompts, all_negative_prompts, batch_sizes = generate_combinatorial_batches(
+                (
+                    all_prompts,
+                    all_negative_prompts,
+                    recorded_pos,
+                    recorded_neg,
+                    batch_sizes,
+                ) = generate_combinatorial_batches_with_choices(
                     generator,
                     negative_generator,
                     original_prompt,
@@ -499,7 +776,12 @@ class Script(scripts.Script):
                     )
                     all_seeds = p.all_seeds
 
-                all_prompts, all_negative_prompts = generate_prompts(
+                (
+                    all_prompts,
+                    all_negative_prompts,
+                    recorded_pos,
+                    recorded_neg,
+                ) = generate_prompts_with_choices(
                     prompt_generator=generator,
                     negative_prompt_generator=negative_generator,
                     prompt=original_prompt,
@@ -512,6 +794,8 @@ class Script(scripts.Script):
             logger.exception(e)
             all_prompts = [str(e)]
             all_negative_prompts = [str(e)]
+            recorded_pos = [{}]
+            recorded_neg = [{}]
 
         updated_count = len(all_prompts)
         p.n_iter = math.ceil(updated_count / p.batch_size)
@@ -557,17 +841,81 @@ class Script(scripts.Script):
         p.prompt_for_display = original_prompt
         p.prompt = original_prompt
 
+        recorded_hr_pos: list[ChoiceMap] = []
+        recorded_hr_neg: list[ChoiceMap] = []
+
         if hr_fix_enabled:
-            p.all_hr_prompts = _get_hr_fix_prompts(
-                all_prompts,
-                original_hr_prompt,
-                original_prompt,
+            hr_pos_attr = getattr(p, "_hr_prompt_was_empty", None)
+            hr_pos_was_empty = (
+                bool(hr_pos_attr)
+                if hr_pos_attr is not None
+                else (not original_hr_prompt or original_hr_prompt == original_prompt)
             )
-            p.all_hr_negative_prompts = _get_hr_fix_prompts(
-                all_negative_prompts,
-                original_negative_hr_prompt,
-                original_negative_prompt,
+            hr_neg_attr = getattr(p, "_hr_negative_prompt_was_empty", None)
+            hr_neg_was_empty = (
+                bool(hr_neg_attr)
+                if hr_neg_attr is not None
+                else (
+                    not original_negative_hr_prompt
+                    or original_negative_hr_prompt == original_negative_prompt
+                )
             )
+            if original_hr_prompt == original_prompt and not _has_dp_syntax(
+                original_hr_prompt, parser_config, enable_jinja_templates
+            ):
+                hr_pos_was_empty = True
+            if (
+                original_negative_hr_prompt == original_negative_prompt
+                and not _has_dp_syntax(
+                    original_negative_hr_prompt, parser_config, enable_jinja_templates
+                )
+            ):
+                hr_neg_was_empty = True
+            jinja_context = (
+                _build_jinja_context(p, original_prompt, original_negative_prompt)
+                if enable_jinja_templates
+                else None
+            )
+            p.all_hr_prompts, recorded_hr_pos = _expand_hr_prompts(
+                p=p,
+                base_prompts=all_prompts,
+                base_choices=recorded_pos,
+                original_hr_prompt=original_hr_prompt,
+                hr_was_empty=hr_pos_was_empty,
+                wildcard_manager=self._wildcard_manager,
+                parser_config=parser_config,
+                fallback_seed=original_seed,
+                salt="hr",
+                sync=bool(sync_secondary_prompts),
+                freeze=freeze,
+                unlink_seed=unlink_seed_from_prompt,
+                ignore_whitespace=ignore_whitespace,
+                is_jinja=enable_jinja_templates,
+                jinja_context=jinja_context,
+            )
+            p.all_hr_negative_prompts, recorded_hr_neg = _expand_hr_prompts(
+                p=p,
+                base_prompts=all_negative_prompts,
+                base_choices=recorded_neg,
+                original_hr_prompt=original_negative_hr_prompt,
+                hr_was_empty=hr_neg_was_empty,
+                wildcard_manager=self._wildcard_manager,
+                parser_config=parser_config,
+                fallback_seed=original_seed,
+                salt="hr_neg",
+                sync=bool(sync_secondary_prompts),
+                freeze=freeze,
+                unlink_seed=unlink_seed_from_prompt,
+                ignore_whitespace=ignore_whitespace,
+                is_jinja=enable_jinja_templates,
+                jinja_context=jinja_context,
+            )
+
+        p._dp_sync_prompts = bool(sync_secondary_prompts)
+        p._dp_pos_choices = recorded_pos
+        p._dp_neg_choices = recorded_neg
+        p._dp_hr_pos_choices = recorded_hr_pos
+        p._dp_hr_neg_choices = recorded_hr_neg
 
         # Forge/reForge stores `main_prompt` before extensions run and uses it for
         # the batch-grid infotext (`infotexts[0]`). Resolve it when generating a
